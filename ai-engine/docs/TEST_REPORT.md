@@ -85,6 +85,13 @@ $ TEST_DATABASE_URL=postgresql+psycopg://... pytest   253 passed, 3 skipped   (P
 $ pip-audit -r requirements.txt                  No known vulnerabilities found  (добавлен cryptography>=42)
 ```
 
+GitHub Actions (коммит `713807d`): https://github.com/Bigfigboy/marketplace-ai-engine/actions/runs/45857151044
+
+```
+Linux   (ubuntu-latest, Python 3.12.16):  253 passed, 3 skipped (Windows-only)
+Windows (windows-latest, Python 3.12.10): 255 passed, 1 skipped (Unix-only)
+```
+
 Что реально, а что имитировано:
 
 | Проверка | Как |
