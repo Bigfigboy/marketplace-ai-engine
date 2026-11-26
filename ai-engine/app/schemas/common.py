@@ -99,6 +99,9 @@ class RunResponse(BaseModel):
     model: str | None = None
     data: dict[str, Any] | None = Field(default=None, description="Agent-specific structured output")
     warnings: list[str] = Field(default_factory=list)
+    agent_type: Literal["builtin", "external_http"] = Field(
+        default="builtin", description="builtin = Keme AI agent; external_http = approved third-party agent "
+                                       "called over HTTPS (mode is then \"none\": the engine made no LLM call)")
 
 
 class AgentInfo(BaseModel):
@@ -113,6 +116,8 @@ class AgentInfo(BaseModel):
     input_schema: dict[str, Any]
     output_schema: dict[str, Any]
     accepted_file_purposes: list[str] = Field(default_factory=list)
+    agent_type: Literal["builtin", "external_http"] = "builtin"
+    developer_id: str | None = Field(default=None, description="Backend 2 developer id (external agents only)")
 
 
 class AgentList(BaseModel):
@@ -158,6 +163,8 @@ class RunRecord(BaseModel):
     model: str | None
     file_count: int
     source_count: int
+    agent_type: str = "builtin"
+    external_request_id: str | None = None
     created_at: datetime
 
 
@@ -200,3 +207,7 @@ class HealthResponse(BaseModel):
     model: str
     database: Literal["ok", "error"]
     agents: list[str]
+    database_backend: str = Field(default="sqlite", description="sqlite | postgresql (no connection details)")
+    external_agents: dict[str, Any] = Field(default_factory=dict,
+                                            description="Third-party agent support: enabled, registry_configured, "
+                                                        "secrets_key_configured, approved_count")

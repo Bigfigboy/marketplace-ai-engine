@@ -123,8 +123,29 @@ class Settings(BaseSettings):
     # Comma-separated list of trusted, in-repository agent modules to load.
     agent_modules: str = "app.agents.marketing,app.agents.support,app.agents.hr"
 
+    # ── Third-party (external_http) agents ───────────────────────────────────
+    # Registry API (/registry/*) for the trusted Backend 2 / platform admin. A separate secret
+    # from JWT_SECRET: business tokens can never manage agents. Unset = registry disabled.
+    registry_jwt_secret: SecretStr | None = None
+    registry_jwt_audience: str = "ai-engine-registry"
+    registry_jwt_issuer: str | None = None            # defaults to JWT_ISSUER
+    registry_token_max_ttl_seconds: int = Field(default=900, ge=60, le=3600)
+    # Fernet key that encrypts external agents' credentials at rest (and keys pseudonymous ids).
+    external_agent_secrets_key: SecretStr | None = None
+    external_agents_enabled: bool = True
+    # Optional allowlist of host suffixes (e.g. "example.com,agents.example.org"); empty = any public host.
+    external_agent_allowed_host_suffixes: str = ""
+    external_agent_allowed_ports: str = "443"
+    external_agent_default_timeout_seconds: float = Field(default=30.0, gt=0, le=120)
+    external_agent_max_timeout_seconds: float = Field(default=60.0, gt=0, le=120)
+    external_agent_connect_timeout_seconds: float = Field(default=5.0, gt=0, le=30)
+    external_agent_max_request_bytes: int = Field(default=64 * 1024, ge=1024, le=1024 * 1024)
+    external_agent_max_response_bytes: int = Field(default=256 * 1024, ge=1024, le=4 * 1024 * 1024)
+    external_agent_max_concurrency: int = Field(default=16, ge=1, le=1000)          # whole engine
+    external_agent_default_concurrency: int = Field(default=4, ge=1, le=100)        # per agent
+
     @field_validator("openai_api_key", "jwt_secret", "demo_api_key", "groq_api_key", "gemini_api_key",
-                     "openrouter_api_key", mode="before")
+                     "openrouter_api_key", "registry_jwt_secret", "external_agent_secrets_key", mode="before")
     @classmethod
     def _empty_secret_is_none(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
@@ -151,6 +172,7 @@ class Settings(BaseSettings):
         "openrouter_model",
         "openrouter_app_url",
         "ollama_model",
+        "registry_jwt_issuer",
         mode="before",
     )
     @classmethod
@@ -168,6 +190,15 @@ class Settings(BaseSettings):
         origins = [o.strip() for o in self.cors_origins.split(",") if o.strip()]
         # A wildcard together with credentials is unsafe; it is never allowed.
         return [o for o in origins if o != "*"]
+
+    @property
+    def external_allowed_host_suffixes(self) -> tuple[str, ...]:
+        return tuple(h.strip().lower().lstrip(".") for h in self.external_agent_allowed_host_suffixes.split(",")
+                     if h.strip())
+
+    @property
+    def external_allowed_ports(self) -> frozenset[int]:
+        return frozenset(int(p) for p in self.external_agent_allowed_ports.split(",") if p.strip().isdigit())
 
     @property
     def agent_module_list(self) -> list[str]:

@@ -19,6 +19,7 @@ from sqlalchemy import select
 
 from app import __version__
 from app.agents.registry import AgentRegistry
+from app.api.registry_routes import router as registry_router
 from app.api.routes import router
 from app.core.config import BASE_DIR, Settings, get_settings
 from app.core.errors import install_error_handlers
@@ -28,6 +29,7 @@ from app.database.session import build_engine, build_sessionmaker, run_migration
 from app.security.auth import create_api_key, hash_api_key
 from app.security.middleware import AuthMiddleware, BodySizeLimitMiddleware, RequestContextMiddleware
 from app.security.rate_limit import SlidingWindowRateLimiter
+from app.services.external_client import ExternalAgentClient
 from app.services.llm import LLMProvider, build_llm_provider
 
 logger = logging.getLogger("app")
@@ -72,6 +74,11 @@ def create_app(settings: Settings | None = None, llm: LLMProvider | None = None)
             run_migrations(settings.database_url)
         Path(settings.storage_dir).mkdir(parents=True, exist_ok=True, mode=0o700)
         _seed_demo_key(app)
+        if (settings.registry_jwt_secret is not None and app.state.engine.dialect.name == "sqlite"
+                and settings.app_env == "production"):
+            # Render Free disks are ephemeral: registered agents would vanish on restart.
+            logger.warning("external_agent_registry_on_ephemeral_storage",
+                           extra={"hint": "set DATABASE_URL to PostgreSQL (see docs/RENDER_DEPLOYMENT_GUIDE.md)"})
         logger.info("startup", extra={"llm_provider": app.state.llm.mode, "model": app.state.llm.model,
                                       "agents": ",".join(app.state.registry.slugs())})
         yield
@@ -88,6 +95,7 @@ def create_app(settings: Settings | None = None, llm: LLMProvider | None = None)
     app.state.engine = build_engine(settings)
     app.state.session_factory = build_sessionmaker(app.state.engine)
     app.state.llm = llm or build_llm_provider(settings)
+    app.state.external_client = ExternalAgentClient(settings)
     app.state.rate_limiter = SlidingWindowRateLimiter(settings.rate_limit_per_minute)
     app.state.auth_failure_limiter = SlidingWindowRateLimiter(settings.auth_failures_per_minute)
     registry = AgentRegistry()
@@ -103,12 +111,13 @@ def create_app(settings: Settings | None = None, llm: LLMProvider | None = None)
         CORSMiddleware,
         allow_origins=settings.cors_origin_list,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Authorization", "X-API-Key", "Content-Type"],
         expose_headers=["X-Request-ID", "Retry-After"],
         max_age=600,
     )
     app.include_router(router)
+    app.include_router(registry_router)
 
     demo_dir = BASE_DIR / "demo"
     if settings.enable_demo_ui and demo_dir.is_dir():

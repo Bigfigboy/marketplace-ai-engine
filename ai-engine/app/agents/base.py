@@ -53,6 +53,7 @@ class AgentContext:
     llm_mode: str = "none"
     model: str | None = None
     warnings: list[str] = field(default_factory=list)
+    external_request_id: str | None = None
 
     def remaining_seconds(self) -> float:
         return self.deadline - time.monotonic()
@@ -103,6 +104,7 @@ class AgentContext:
 class BaseAgent(ABC):
     """Interface every marketplace agent implements."""
 
+    agent_type: ClassVar[str] = "builtin"
     id: ClassVar[str]
     slug: ClassVar[str]
     name: ClassVar[str]

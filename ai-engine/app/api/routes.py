@@ -9,9 +9,10 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app import __version__
+from app.agents.external_http import external_info
 from app.api.deps import DB, CurrentPrincipal
-from app.core.errors import FileValidationError, NotFoundError
-from app.database.models import AgentRun
+from app.core.errors import FileValidationError, ForbiddenError, NotFoundError
+from app.database.models import AgentRun, ExternalAgent
 from app.schemas.common import (
     AgentInfo,
     AgentList,
@@ -27,6 +28,7 @@ from app.schemas.common import (
     UsageStats,
 )
 from app.security.auth import Principal
+from app.services import external_registry
 from app.services import files as file_service
 from app.services.llm import UnconfiguredProvider
 from app.services.llm_providers import PROFILES
@@ -57,7 +59,20 @@ def health(request: Request) -> HealthResponse:
     llm = state.llm
     problem = getattr(llm, "code", None) if isinstance(llm, UnconfiguredProvider) else None
     profile = PROFILES.get(llm.mode)
+    external = {"enabled": state.settings.external_agents_enabled,
+                "registry_configured": state.settings.registry_jwt_secret is not None,
+                "secrets_key_configured": state.settings.external_agent_secrets_key is not None,
+                "approved_count": None}
+    if db_status == "ok":
+        try:
+            with state.session_factory() as db:
+                external["approved_count"] = db.scalar(
+                    select(func.count()).select_from(ExternalAgent).where(
+                        ExternalAgent.approval_status == "approved", ExternalAgent.is_active.is_(True)))
+        except Exception:  # noqa: BLE001 - health must never fail on this
+            external["approved_count"] = None
     return HealthResponse(
+        database_backend=state.engine.dialect.name, external_agents=external,
         status="ok" if db_status == "ok" and problem is None else "degraded",
         version=__version__, llm_mode=llm.mode, llm_provider=llm.mode,
         llm_billing=profile.billing if profile else "none", llm_configured=problem is None,
@@ -66,15 +81,29 @@ def health(request: Request) -> HealthResponse:
 
 
 # ── Agents ───────────────────────────────────────────────────────────────────
-@router.get("/agents", response_model=AgentList, tags=["agents"], responses=ERRORS, summary="List agents")
-def list_agents(request: Request, principal: Principal = CurrentPrincipal) -> AgentList:
-    return AgentList(agents=[a.info() for a in request.app.state.registry.all()])
+@router.get("/agents", response_model=AgentList, tags=["agents"], responses=ERRORS,
+            summary="List agents: built-in + approved third-party agents visible to this company")
+def list_agents(request: Request, db: Session = DB, principal: Principal = CurrentPrincipal) -> AgentList:
+    state = request.app.state
+    agents = [a.info() for a in state.registry.all()]
+    if state.settings.external_agents_enabled:
+        agents += [external_info(a) for a in external_registry.visible_for_catalog(db, principal)]
+    return AgentList(agents=agents)
 
 
 @router.get("/agents/{slug}", response_model=AgentInfo, tags=["agents"], responses=ERRORS,
             summary="Agent metadata, input and output schema")
-def get_agent(slug: str, request: Request, principal: Principal = CurrentPrincipal) -> AgentInfo:
-    return request.app.state.registry.get(slug).info()
+def get_agent(slug: str, request: Request, db: Session = DB, principal: Principal = CurrentPrincipal) -> AgentInfo:
+    state = request.app.state
+    if slug in state.registry.slugs() or not state.settings.external_agents_enabled:
+        return state.registry.get(slug).info()
+    try:
+        config = external_registry.find_runnable(db, slug, principal)
+    except ForbiddenError:
+        config = None  # not approved / disabled / not visible: not part of this company's catalog
+    if config is None:
+        raise NotFoundError("Agent not found", code="agent_not_found")
+    return external_info(config)
 
 
 @router.post("/agents/{slug}/run", response_model=RunResponse, tags=["agents"],
@@ -85,7 +114,7 @@ def run_agent(slug: str, body: RunRequest, request: Request, db: Session = DB,
               principal: Principal = CurrentPrincipal) -> RunResponse:
     state = request.app.state
     return execute_run(db=db, settings=state.settings, registry=state.registry, llm=state.llm,
-                       principal=principal, slug=slug, request=body)
+                       principal=principal, slug=slug, request=body, external_client=state.external_client)
 
 
 # ── Files ────────────────────────────────────────────────────────────────────

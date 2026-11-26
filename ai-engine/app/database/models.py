@@ -6,6 +6,7 @@ import uuid
 from datetime import UTC, datetime
 
 from sqlalchemy import (
+    JSON,
     Boolean,
     DateTime,
     Float,
@@ -124,4 +125,62 @@ class AgentRun(Base):
     model: Mapped[str | None] = mapped_column(String(100), nullable=True)
     file_count: Mapped[int] = mapped_column(Integer, default=0)
     source_count: Mapped[int] = mapped_column(Integer, default=0)
+    agent_type: Mapped[str] = mapped_column(String(16), default="builtin", server_default="builtin")
+    external_agent_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    external_request_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class ExternalAgent(Base):
+    """Technical configuration of an approved third-party agent served over HTTPS.
+
+    Moderation decisions live in Backend 2 (source of truth); this row mirrors them
+    (``approval_status``) so the engine can refuse to run anything that is not approved.
+    """
+
+    __tablename__ = "external_agents"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    slug: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(120))
+    description: Mapped[str] = mapped_column(Text, default="")
+    category: Mapped[str] = mapped_column(String(64), default="other")
+    version: Mapped[str] = mapped_column(String(32), default="1.0.0")
+    developer_id: Mapped[str] = mapped_column(String(128))        # Backend 2 profile id
+    backend_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)  # e.g. submission id
+    api_version: Mapped[str] = mapped_column(String(16), default="1")
+    endpoint_url: Mapped[str] = mapped_column(String(2048))
+    health_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    auth_method: Mapped[str] = mapped_column(String(16), default="hmac_sha256")  # hmac_sha256 | bearer
+    auth_secret_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    auth_secret_rotated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approval_status: Mapped[str] = mapped_column(String(16), default="pending")  # pending|approved|rejected
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    visibility: Mapped[str] = mapped_column(String(16), default="marketplace")   # marketplace|restricted
+    supported_languages: Mapped[list] = mapped_column(JSON, default=lambda: ["ru", "kk", "en"])
+    capabilities: Mapped[list] = mapped_column(JSON, default=list)
+    input_schema: Mapped[dict] = mapped_column(JSON, default=dict)
+    output_schema: Mapped[dict] = mapped_column(JSON, default=dict)
+    accepts_history: Mapped[bool] = mapped_column(Boolean, default=False)
+    timeout_seconds: Mapped[float] = mapped_column(Float, default=30.0)
+    max_concurrency: Mapped[int] = mapped_column(Integer, default=4)
+    revision: Mapped[int] = mapped_column(Integer, default=1)
+    last_health_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    last_health_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+    updated_by: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class ExternalAgentGrant(Base):
+    """Companies allowed to run a ``restricted`` external agent (by marketplace company id)."""
+
+    __tablename__ = "external_agent_grants"
+    __table_args__ = (UniqueConstraint("agent_id", "company_external_id", name="uq_external_grant"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_id)
+    agent_id: Mapped[str] = mapped_column(ForeignKey("external_agents.id", ondelete="CASCADE"), index=True)
+    company_external_id: Mapped[str] = mapped_column(String(128))
+    created_by: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)

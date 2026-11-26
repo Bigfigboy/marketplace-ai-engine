@@ -20,12 +20,14 @@ ENGINE_SECRET = "test-engine-secret-not-a-real-one-0123456789abcdef"
 SUPABASE_SECRET = "test-supabase-secret-not-a-real-one-0123456789"
 AUD, ISS = "ai-engine", "marketplace-backend"
 
+# "agent_type" (and the run record's agent_type/external_request_id) were added for third-party agents.
+# Additive only: Backend 2's response models (Execution, EngineRunMetadata) ignore unknown fields.
 RUN_RESPONSE_KEYS = {"run_id", "agent", "agent_version", "status", "response", "language", "sources", "usage",
-                     "execution_time_ms", "mode", "model", "data", "warnings"}
+                     "execution_time_ms", "mode", "model", "data", "warnings", "agent_type"}
 USAGE_KEYS = {"input_tokens", "output_tokens", "total_tokens", "estimated_cost", "currency"}
 RUN_RECORD_KEYS = {"id", "agent_slug", "agent_version", "status", "input_tokens", "output_tokens", "estimated_cost",
                    "execution_time_ms", "error_code", "language", "llm_mode", "model", "file_count", "source_count",
-                   "created_at"}
+                   "created_at", "agent_type", "external_request_id"}
 
 
 def engine_token(sub: str, company_id: str, role: str = "member", *, ttl: int = 300, secret: str = ENGINE_SECRET,

@@ -14,14 +14,19 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from app.core.errors import AuthError, error_body
+from app.core.errors import AppError, AuthError, error_body
 from app.security.auth import authenticate, extract_credential
+from app.security.registry_auth import authenticate_registry
 
 logger = logging.getLogger("app.http")
 
 PUBLIC_PATHS = frozenset({"/", "/health", "/docs", "/docs/oauth2-redirect", "/redoc",
                           "/openapi.json", "/favicon.ico"})
 PUBLIC_PREFIXES = ("/demo",)
+
+
+def is_registry(path: str) -> bool:
+    return path == "/registry" or path.startswith("/registry/")
 
 
 def is_public(path: str) -> bool:
@@ -68,6 +73,8 @@ class AuthMiddleware(BaseHTTPMiddleware):
         credential = extract_credential(request.headers.get("authorization"), request.headers.get("x-api-key"))
         if credential is None:
             return self._deny(request, AuthError("Authentication required", code="auth_required"))
+        if is_registry(request.url.path):
+            return await self._registry(request, call_next, credential, client_ip)
 
         def _auth():
             with app.state.session_factory() as db:
@@ -89,6 +96,30 @@ class AuthMiddleware(BaseHTTPMiddleware):
                                 content=error_body("rate_limited", "Rate limit exceeded, retry later",
                                                    request_id=request.state.request_id))
         request.state.principal = principal
+        return await call_next(request)
+
+    async def _registry(self, request: Request, call_next: RequestResponseEndpoint, credential: str,
+                        client_ip: str) -> Response:
+        """Registry endpoints accept only registry tokens (separate secret and audience)."""
+        app = request.app
+        try:
+            actor = authenticate_registry(app.state.settings, credential)
+        except AuthError as exc:
+            allowed, retry_after = app.state.auth_failure_limiter.hit(f"ip:{client_ip}")
+            if not allowed:
+                return JSONResponse(status_code=429, headers={"Retry-After": str(retry_after)},
+                                    content=error_body("rate_limited", "Too many failed authentication attempts",
+                                                       request_id=request.state.request_id))
+            return self._deny(request, exc)
+        except AppError as exc:
+            return JSONResponse(status_code=exc.status_code,
+                                content=error_body(exc.code, exc.message, request_id=request.state.request_id))
+        allowed, retry_after = app.state.rate_limiter.hit(actor.rate_limit_key)
+        if not allowed:
+            return JSONResponse(status_code=429, headers={"Retry-After": str(retry_after)},
+                                content=error_body("rate_limited", "Rate limit exceeded, retry later",
+                                                   request_id=request.state.request_id))
+        request.state.registry_actor = actor
         return await call_next(request)
 
     @staticmethod
