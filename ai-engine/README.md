@@ -162,6 +162,12 @@ ai-engine/
 - **Интеграция с Backend 2 (Supabase):** [AI_ENGINE_HANDOFF.md](docs/AI_ENGINE_HANDOFF.md),
   [API_CONTRACT.md](docs/API_CONTRACT.md), [SUPABASE_INTEGRATION.md](docs/SUPABASE_INTEGRATION.md),
   [INTEGRATION_CHECKLIST.md](docs/INTEGRATION_CHECKLIST.md)
+- **Сторонние агенты (`external_http`):** стандарт для разработчиков
+  [THIRD_PARTY_AGENT_STANDARD.md](docs/THIRD_PARTY_AGENT_STANDARD.md) и пример
+  [examples/third_party_agent](examples/third_party_agent/README.md); интеграция Backend 2
+  [THIRD_PARTY_AGENT_BACKEND2_INTEGRATION.md](docs/THIRD_PARTY_AGENT_BACKEND2_INTEGRATION.md); деплой
+  [RENDER_DEPLOYMENT_GUIDE.md](docs/RENDER_DEPLOYMENT_GUIDE.md); безопасность
+  [THIRD_PARTY_AGENTS_SECURITY.md](docs/THIRD_PARTY_AGENTS_SECURITY.md)
 - [API_DOCUMENTATION.md](docs/API_DOCUMENTATION.md) — endpoints, схемы, коды ошибок
 - [INTEGRATION_GUIDE.md](docs/INTEGRATION_GUIDE.md) — подключение фронтенда маркетплейса, новые агенты, PostgreSQL, деплой
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — устройство движка, безопасность, масштабирование

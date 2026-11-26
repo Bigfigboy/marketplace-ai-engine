@@ -83,17 +83,18 @@
 | HTTP | `code` |
 |---|---|
 | 401 | `auth_required`, `invalid_credentials`, `token_expired` |
-| 403 | `knowledge_base_admin_only` |
-| 404 | `agent_not_found`, `file_not_found`, `run_not_found`, `not_found` — также при попытке доступа к чужим данным |
+| 403 | `knowledge_base_admin_only`, `agent_not_approved`, `agent_disabled`, `registry_scope_missing`, `agent_owner_mismatch` |
+| 404 | `agent_not_found`, `file_not_found`, `run_not_found`, `grant_not_found`, `not_found` — также при попытке доступа к чужим данным и к приватному стороннему агенту без гранта |
+| 409 | `slug_conflict`, `revision_conflict`, `agent_not_approved` (реестр: включение неодобренного агента) |
 | 405 | `method_not_allowed` |
-| 413 | `file_too_large`, `payload_too_large`, `input_token_limit_exceeded`, `llm_request_too_large` |
+| 413 | `file_too_large`, `payload_too_large`, `input_token_limit_exceeded`, `llm_request_too_large`, `external_agent_request_too_large` |
 | 415 | `unsupported_file_type` |
-| 422 | `validation_error`, `message_too_long`, `unsupported_language`, `too_many_files`, `file_purpose_not_accepted`, `invalid_purpose`, `empty_file`, `empty_document`, `corrupted_file`, `encrypted_pdf`, `ocr_required`, `too_many_pages`, `file_type_mismatch`, `document_too_complex`, `resume_required`, `job_description_required`, `hr_task_unclear`, `one_resume_per_run`, `too_many_job_descriptions`, `job_description_looks_like_resume` |
-| 429 | `rate_limited`, `daily_limit_exceeded`, `spend_limit_exceeded`, `company_spend_limit_exceeded`, `llm_rate_limited`, `llm_free_quota_exhausted` |
+| 422 | `validation_error`, `message_too_long`, `unsupported_language`, `too_many_files`, `file_purpose_not_accepted`, `invalid_purpose`, `empty_file`, `empty_document`, `corrupted_file`, `encrypted_pdf`, `ocr_required`, `too_many_pages`, `file_type_mismatch`, `document_too_complex`, `resume_required`, `job_description_required`, `hr_task_unclear`, `one_resume_per_run`, `too_many_job_descriptions`, `job_description_looks_like_resume`, `external_agent_files_not_supported`, `invalid_endpoint`, `endpoint_https_required`, `endpoint_host_not_allowed`, `endpoint_port_not_allowed` |
+| 429 | `rate_limited`, `daily_limit_exceeded`, `spend_limit_exceeded`, `company_spend_limit_exceeded`, `llm_rate_limited`, `llm_free_quota_exhausted`, `external_agent_busy`, `external_agent_rate_limited` |
 | 500 | `internal_error`, `document_processing_failed` |
-| 502 | `llm_unavailable`, `llm_auth_failed`, `llm_model_not_found`, `llm_bad_request`, `llm_quota_exceeded`, `llm_error`, `llm_invalid_output`, `llm_empty_output` |
-| 503 | `llm_not_configured`, `llm_model_not_allowed` |
-| 504 | `llm_timeout` |
+| 502 | `llm_unavailable`, `llm_auth_failed`, `llm_model_not_found`, `llm_bad_request`, `llm_quota_exceeded`, `llm_error`, `llm_invalid_output`, `llm_empty_output`, `external_agent_unavailable`, `external_agent_auth_failed`, `external_agent_rejected_request`, `external_agent_redirect_blocked`, `external_agent_invalid_response`, `external_agent_response_too_large`, `endpoint_unresolvable`, `endpoint_host_not_allowed` |
+| 503 | `llm_not_configured`, `llm_model_not_allowed`, `registry_not_configured` |
+| 504 | `llm_timeout`, `external_agent_timeout` |
 
 Рекомендация Backend 2: 4xx — показать пользователю (кроме 401 → обновить engine token), 429/503/504 —
 повторить после `Retry-After`, 5xx/502 — показать «AI временно недоступен», сохранить `run_id`/`request_id`.
@@ -105,8 +106,12 @@
 ```json
 {"status": "ok", "version": "1.0.0", "llm_mode": "mock", "llm_provider": "mock", "llm_billing": "none",
  "llm_configured": true, "llm_problem": null, "model": "mock", "database": "ok",
- "agents": ["marketing", "support", "hr"]}
+ "agents": ["marketing", "support", "hr"], "database_backend": "postgresql",
+ "external_agents": {"enabled": true, "registry_configured": true, "secrets_key_configured": true,
+                     "approved_count": 1}}
 ```
+`database_backend` и `external_agents` — новые поля (итерация 7): `sqlite` на бесплатном Render означает
+временную базу; `registry_configured: false` — реестр сторонних агентов выключен.
 `status: "degraded"` — БД недоступна или выбранный LLM-провайдер не настроен (`llm_problem`).
 `llm_provider`: `mock | openai | groq | gemini | openrouter | ollama`; `llm_billing`: `paid | free | local | none`.
 
@@ -121,6 +126,10 @@
  "output_schema": {"...": "JSON Schema поля data"}, "accepted_file_purposes": ["resume", "job_description"]}
 ```
 `GET /agents` → `{"agents": [ ... ]}`; неизвестный slug → `404 agent_not_found`.
+
+Новые поля (добавлены, ваши модели их игнорируют): `agent_type` (`builtin` | `external_http`) и
+`developer_id` (для сторонних агентов). Сторонний агент виден только если он одобрен, активен и доступен
+компании (`visibility: marketplace` или грант для `restricted`); у него `accepted_file_purposes: []`.
 
 ### `POST /agents/{slug}/run`
 
@@ -160,6 +169,18 @@
 - `usage.estimated_cost`: только для платного `openai` (по тарифам из конфигурации, иначе `null`); для
   бесплатных/локальных провайдеров и mock — `0.0`.
 - `response` — Markdown от модели: рендерить с экранированием HTML.
+- `agent_type` (новое поле): `builtin` или `external_http`. Для сторонних агентов: `mode: "none"`,
+  `model: null`, `sources: []`, `estimated_cost: 0.0`, `file_ids` запрещены
+  (`422 external_agent_files_not_supported`), ответ сформирован сервером разработчика.
+  Подробно — [THIRD_PARTY_AGENT_BACKEND2_INTEGRATION.md](THIRD_PARTY_AGENT_BACKEND2_INTEGRATION.md).
+
+### Реестр сторонних агентов `/registry/external-agents/...` — только сервер Backend 2
+
+Отдельный токен (секрет `REGISTRY_JWT_SECRET`, `aud=ai-engine-registry`, scope `registry:read`/`registry:write`,
+срок ≤ 900 с). Бизнес-токены здесь получают `401`, токены реестра — на остальных endpoints.
+`GET ""`, `GET|PUT|PATCH /{slug}`, `POST /{slug}/disable|enable|rotate-secret|health-check`,
+`GET /{slug}/grants`, `PUT|DELETE /{slug}/grants/{company_id}`. Полное описание, примеры и
+последовательность интеграции — [THIRD_PARTY_AGENT_BACKEND2_INTEGRATION.md](THIRD_PARTY_AGENT_BACKEND2_INTEGRATION.md).
 
 ### `POST /files/upload`
 

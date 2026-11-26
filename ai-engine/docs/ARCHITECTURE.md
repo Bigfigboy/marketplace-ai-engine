@@ -40,11 +40,9 @@ Marketplace frontend ──► Marketplace backend ──(JWT / API key)──�
 ### Масштабирование до сотен агентов
 
 - Каталог/метаданные — из `GET /agents`; маркетплейс хранит цены и подписки у себя.
-- Агенты от сторонних разработчиков **не исполняются** внутри движка. Путь развития:
-  (1) декларативные агенты (промпт + схема опций + разрешённые типы файлов в БД) с исполнением
-  тем же runner'ом — без стороннего кода; (2) сторонний код — как отдельные сервисы в изолированной
-  среде с HTTP-контрактом `RunRequest → RunResponse`, вызываемые через «remote agent» адаптер,
-  с ревью, подписью образов и лимитами.
+- Агенты от сторонних разработчиков **не исполняются** внутри движка: их код работает на серверах
+  разработчиков, движок вызывает их по HTTPS (тип `external_http`, итерация 7, раздел ниже).
+  Декларативные агенты (промпт + схема в БД) — возможный следующий шаг.
 - Горизонтально: несколько реплик за балансировщиком + PostgreSQL + Redis для rate limit +
   объектное хранилище для файлов; тяжёлые запросы — через очередь (Celery/RQ) с polling по `run_id`.
 
@@ -167,3 +165,29 @@ model, file_count, source_count`. Тексты запросов/ответов *
 9. Синхронная обработка запросов; долгие генерации держат соединение до `REQUEST_TIMEOUT_SECONDS`.
 10. Нет стриминга ответов и сохранения истории диалогов на сервере (история передаётся клиентом).
 11. Docker-образ собран и запущен в песочнице; `docker compose` с PostgreSQL-профилем не запускался.
+
+
+## Сторонние агенты (`external_http`, итерация 7)
+
+```
+Backend 2 (модерация) ──/registry (REGISTRY_JWT_SECRET)──► external_registry ──► external_agents, external_agent_grants
+Бизнес ─► Backend 2 ──POST /agents/{slug}/run (JWT_SECRET)──► runner.resolve_agent
+   builtin? → BaseAgent (как раньше)
+   external? → find_runnable (одобрен, активен, видим компании) → ExternalHttpAgent
+        → ExternalAgentClient: SSRF-проверка URL + DNS на каждом вызове → IP pinning + SNI
+        → подпись HMAC (секрет расшифровывается Fernet) → один общий дедлайн, лимиты размера/параллелизма
+        → проверка ответа (ExternalResponse) → RunResponse (agent_type=external_http, mode=none) → agent_runs
+```
+
+| Модуль | Назначение |
+|---|---|
+| `app/services/ssrf.py` | только HTTPS/443, без IP-литералов и внутренних имён; все DNS-адреса должны быть публичными (IPv4/IPv6, mapped, NAT64, 6to4, Teredo) |
+| `app/services/external_client.py` | исходящий вызов: закреплённый IP, SNI, без редиректов/прокси/сжатия, лимиты размера, общий дедлайн, семафоры (агент ≤ половины общего лимита), без повторов |
+| `app/services/external_registry.py` | реестр: регистрация, PATCH (смена адреса → повторная модерация), enable/disable, гранты, ревизии |
+| `app/services/agent_secrets.py` | Fernet-шифрование секретов агентов, HMAC-подпись, псевдонимы компании/пользователя |
+| `app/security/registry_auth.py` | токены реестра (отдельный секрет, `aud`, scopes, короткий срок) |
+| `app/agents/external_http.py` | адаптер `BaseAgent` → минимальный payload (без файлов, история только по согласию) |
+
+Хранение: таблицы `external_agents`, `external_agent_grants` (миграция `0002`), в `agent_runs` —
+`agent_type`, `external_agent_id`, `external_request_id`. Для постоянного реестра нужен PostgreSQL
+(`DATABASE_URL`), см. RENDER_DEPLOYMENT_GUIDE.md. Отчёт по безопасности — THIRD_PARTY_AGENTS_SECURITY.md.

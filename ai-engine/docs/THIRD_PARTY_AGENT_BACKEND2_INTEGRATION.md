@@ -174,8 +174,9 @@ PATCH /registry/external-agents/fin-docs
 ## 6. Приватные агенты и доступ компаний
 
 Для `visibility: "restricted"`: `PUT /registry/external-agents/{slug}/grants/{company_id}` (204), где
-`company_id` — тот же id, что в claim `company_id` бизнес-токена (`profiles.id` бизнеса). Без гранта:
-запуск `403 agent_access_denied`, в каталоге/метаданных агент не виден (`404`). Ваш каталожный токен
+`company_id` — тот же id, что в claim `company_id` бизнес-токена (`profiles.id` бизнеса). Без гранта
+движок отвечает так же, как на несуществующий агент: запуск и метаданные — `404 agent_not_found`
+(чтобы компании не могли перебором узнать приватные slug'и). Ваш каталожный токен
 (`CATALOG_ID`) тоже не увидит такой агент — выдайте ему грант или используйте `marketplace`.
 
 ## 7. Запуск
@@ -216,10 +217,9 @@ Authorization: Bearer <бизнес-токен>
 
 | HTTP | `code` | Значение |
 |---|---|---|
-| 404 | `agent_not_found` | нет такого slug или сторонние агенты выключены |
+| 404 | `agent_not_found` | нет такого slug, сторонние агенты выключены, или агент `restricted` и у компании нет гранта (доступ запрещён, но существование не раскрывается) |
 | 403 | `agent_not_approved` | `approval_status` ≠ `approved` |
 | 403 | `agent_disabled` | отключён |
-| 403 | `agent_access_denied` | `restricted` без гранта для этой компании |
 | 422 | `external_agent_files_not_supported` | переданы `file_ids` |
 | 413 | `external_agent_request_too_large` | запрос > 64 KB |
 | 429 | `external_agent_busy` | превышен лимит одновременных запусков (`Retry-After: 2`) |
@@ -229,10 +229,10 @@ Authorization: Bearer <бизнес-токен>
 | 502 | `external_agent_auth_failed` | агент ответил 401/403 (секрет не установлен/устарел) |
 | 502 | `external_agent_rejected_request` | агент ответил иным 4xx |
 | 502 | `external_agent_redirect_blocked` | агент ответил редиректом |
-| 502 | `external_agent_invalid_response` | ответ не по стандарту |
+| 502 | `external_agent_invalid_response` | ответ не по стандарту (в т.ч. сжатый `Content-Encoding`, слишком глубокая вложенность JSON) |
 | 502 | `external_agent_response_too_large` | ответ > 256 KB |
-| 504 | `external_agent_timeout` | агент не ответил вовремя |
-| 503 | `registry_not_configured` | секрет хранилища ключей не настроен |
+| 504 | `external_agent_timeout` | агент не ответил полностью за `timeout_seconds` (общий лимит на соединение, заголовки и тело) |
+| 503 | `registry_not_configured` | `EXTERNAL_AGENT_SECRETS_KEY` не задан/некорректен (при запуске) или `REGISTRY_JWT_SECRET` не задан, короче 32 символов или равен `JWT_SECRET` (на `/registry/*`) |
 
 Все коды и статусы укладываются в ваш набор `{403, 404, 413, 415, 422, 429, 502, 503, 504}`. В тексте
 ошибок нет URL, IP, секретов и тела ответа агента. У ошибок запуска есть `error.details.run_id` — как и
@@ -294,7 +294,7 @@ AI Engine   ◄─ ответ агента ── проверка формат�
 
 ## 12. Что проверено и как
 
-- Автотесты движка (`tests/test_external_agents.py`, 65 тестов): регистрация и права, запуск и формат ответа,
+- Автотесты движка (`tests/test_external_agents.py`, 84 теста): регистрация и права, запуск и формат ответа,
   подпись HMAC, отключение/одобрение/гранты, ошибки агента, таймаут, неверный JSON, большой ответ, SSRF
   (localhost, частные IP, DNS, rebinding, редиректы), журнал, лимиты, встроенные агенты.
 - Совместимость с **вашими настоящими моделями**: ответы движка прогнаны через `AgentCreate`
@@ -302,3 +302,6 @@ AI Engine   ◄─ ответ агента ── проверка формат�
   без ошибок (локальная проверка, не в CI движка).
 - Ваш Backend 2 целиком (Supabase, RPC, UI) с движком **не запускался**: шаги Backend 2 в сценарии
   имитированы его форматами токенов и запросов.
+- Настоящий TLS (локально): HTTPS-сервер примера агента с тестовым сертификатом, движок подключается по
+  закреплённому IP с SNI — сертификат проверяется по имени хоста, чужое имя отклоняется, неверная подпись → 401.
+- Ручная проверка развернутого движка: `scripts/external_agent_smoke_test.py` (см. RENDER_DEPLOYMENT_GUIDE.md §7).

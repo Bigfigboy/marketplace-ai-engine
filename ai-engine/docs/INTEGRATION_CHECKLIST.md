@@ -100,6 +100,21 @@
 | 7.5 | Тексты HR-запросов/ответов | не сохраняются в Supabase (если так согласовано) |
 | 7.6 | БД движка | не в схеме `public` Supabase; `public.agent_runs` Backend 2 не затронута |
 
+## 7a. Сторонние агенты (`external_http`, по THIRD_PARTY_AGENT_BACKEND2_INTEGRATION.md)
+
+- [ ] На движке: `/health` → `database_backend: "postgresql"`, `registry_configured: true`, `secrets_key_configured: true`
+- [ ] Backend 2: `ENGINE_REGISTRY_JWT_SECRET` = `REGISTRY_JWT_SECRET` движка; отличается от `ENGINE_JWT_SECRET`
+- [ ] Бизнес-токен на `/registry/external-agents` → `401`; токен реестра на `/agents` → `401`
+- [ ] Одобрение заявки → `PUT /registry/external-agents/{engine_slug}` → `201`, `issued_secret` показан разработчику один раз и не сохранён
+- [ ] `GET /agents/{engine_slug}` каталожным токеном → метаданные; карточка создаётся RPC `activate_agent_submission`
+- [ ] `POST /registry/.../health-check` → `ok: true`
+- [ ] Запуск бизнесом → `200`, `agent_type: "external_http"`, `mode: "none"`; ваш `Execution` валидирует ответ
+- [ ] Запуск с `file_ids` → `422 external_agent_files_not_supported`
+- [ ] `disable` → запуск `403 agent_disabled`, агент исчез из `GET /agents`; `enable` → снова работает
+- [ ] Смена `endpoint_url` → `approval_status: pending`, запуск `403 agent_not_approved`
+- [ ] Агент недоступен / таймаут → `502 external_agent_unavailable` / `504 external_agent_timeout`, повторов нет
+- [ ] Сбой RPC после регистрации → компенсация `PATCH {"approval_status": "pending"}`
+
 ## 8. Завершение
 
 - [ ] Все пункты 1–7 пройдены на общем стенде; расхождения записаны с `request_id` и `run_id`

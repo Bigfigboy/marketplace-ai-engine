@@ -1,6 +1,6 @@
 # Test Report
 
-Дата: 20.11.2026 (итерация 6: подготовка к интеграции с Backend 2; итерация 5 — исправление анализа резюме HR Assistant; итерация 4 — загрузка PDF/DOCX на Windows 11; итерация 3 — мультипровайдерный LLM-слой). Все результаты ниже — фактический вывод
+Дата: 26.11.2026 (итерация 7: сторонние агенты `external_http`; итерация 6: подготовка к интеграции с Backend 2; итерация 5 — исправление анализа резюме HR Assistant; итерация 4 — загрузка PDF/DOCX на Windows 11; итерация 3 — мультипровайдерный LLM-слой). Все результаты ниже — фактический вывод
 команд в среде разработки.
 
 ## Важно: что проверено, а что нет
@@ -69,6 +69,43 @@ No known vulnerabilities found
 базы (`escalation_required`, черновик обращения «не отправлен») → загрузка вымышленного резюме →
 сводка HR → пост для marketing на казахском. Ошибок в консоли браузера нет; ширина 390 px — без
 горизонтальной прокрутки. Скрипт `examples/curl_examples.sh` пройден целиком против запущенного сервера.
+
+## Сторонние агенты `external_http` (итерация 7)
+
+Что сделано: реестр сторонних HTTPS-агентов (`/registry/external-agents`, только для сервера Backend 2),
+запуск через прежний `POST /agents/{slug}/run`, SSRF-защита, подпись HMAC, шифрование секретов,
+лимиты, журнал, пример агента `examples/third_party_agent`, скрипт `scripts/external_agent_smoke_test.py`,
+миграция `0002` (только добавление). Документы: THIRD_PARTY_AGENT_STANDARD.md,
+THIRD_PARTY_AGENT_BACKEND2_INTEGRATION.md, RENDER_DEPLOYMENT_GUIDE.md, THIRD_PARTY_AGENTS_SECURITY.md.
+
+```
+$ ruff check .                                   All checks passed!
+$ python -m pytest                               253 passed, 3 skipped   (SQLite, Python 3.13; 84 новых в test_external_agents.py)
+$ TEST_DATABASE_URL=postgresql+psycopg://... pytest   253 passed, 3 skipped   (PostgreSQL 16)
+$ pip-audit -r requirements.txt                  No known vulnerabilities found  (добавлен cryptography>=42)
+```
+
+Что реально, а что имитировано:
+
+| Проверка | Как |
+|---|---|
+| Сеть и DNS в автотестах | **имитированы** (`httpx.MockTransport`, подставной резолвер); реальные сторонние серверы не вызывались |
+| Пример агента ↔ движок | реальный код агента (ASGI в том же процессе) — сценарий «AI Financial Document Assistant»: регистрация → метаданные каталожным токеном Backend 2 → health-check → запуск «120 000 ₸ и 30 000 ₸» → `total_kzt: 150000`; без сумм → `escalation_required` |
+| Настоящий TLS | локально: пример агента под uvicorn с тестовым CA; движок по закреплённому IP 127.0.0.1 с SNI → 200; сертификат на чужое имя → отклонён; неверная подпись → 401 |
+| Backend 2 | его **настоящие** pydantic-модели (`AgentCreate`, `Execution`, `EngineRunMetadata`) принимают ответы движка; сам Backend 2/Supabase не запускался |
+| Откат | старый код (коммит `0224719`) на базе с миграцией `0002`: с `AUTO_MIGRATE=true` не стартует, с `AUTO_MIGRATE=false` — `/health ok` |
+| Скрипт smoke-теста | против локального движка: реестр, токены, понятные ошибки (`endpoint_unresolvable`, `endpoint_host_not_allowed`) |
+| Render, реальные LLM | **не выполнялись** |
+
+Независимое ревью безопасности: 2 подтверждённые проблемы (gzip-бомба — высокая, обход общего дедлайна
+медленной отдачей — средняя) и 5 низких — исправлены, на каждую регрессионный тест (THIRD_PARTY_AGENTS_SECURITY.md §3).
+
+Изменённые контрактные тесты: в `test_backend2_contract.py` в зафиксированные наборы ключей добавлены
+`agent_type` (ответ запуска) и `agent_type`, `external_request_id` (`GET /runs/{id}`) — поля только
+добавлены, модели Backend 2 лишние поля игнорируют (проверено). Старые тесты не удалялись.
+
+Откат: Render → предыдущий деплой (+ `AUTO_MIGRATE=false`, если задан `DATABASE_URL`) или
+`EXTERNAL_AGENTS_ENABLED=false`; в git — `git revert` коммитов итерации 7 (RENDER_DEPLOYMENT_GUIDE.md §9).
 
 ## Подготовка к интеграции с Backend 2 (итерация 6)
 
