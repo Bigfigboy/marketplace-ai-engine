@@ -30,6 +30,7 @@ from app.schemas.common import (
 from app.security.auth import Principal
 from app.services import external_registry
 from app.services import files as file_service
+from app.services.agent_secrets import secrets_key_problem
 from app.services.llm import UnconfiguredProvider
 from app.services.llm_providers import PROFILES
 from app.services.quotas import runs_today
@@ -60,8 +61,8 @@ def health(request: Request) -> HealthResponse:
     problem = getattr(llm, "code", None) if isinstance(llm, UnconfiguredProvider) else None
     profile = PROFILES.get(llm.mode)
     external = {"enabled": state.settings.external_agents_enabled,
-                "registry_configured": state.settings.registry_jwt_secret is not None,
-                "secrets_key_configured": state.settings.external_agent_secrets_key is not None,
+                "registry_configured": state.settings.registry_secret_problem is None,
+                "secrets_key_configured": secrets_key_problem(state.settings) is None,
                 "approved_count": None}
     if db_status == "ok":
         try:

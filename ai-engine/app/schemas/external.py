@@ -6,7 +6,7 @@ import json
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 ApprovalStatus = Literal["pending", "approved", "rejected"]
 EffectiveStatus = Literal["pending", "approved", "rejected", "disabled"]
@@ -113,6 +113,15 @@ class ExternalAgentPatch(BaseModel):
     @classmethod
     def _schemas(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
         return _small_json(value, "schema") if value is not None else value
+
+    @model_validator(mode="after")
+    def _no_nulls(self) -> ExternalAgentPatch:
+        # null means "clear" only where the column is optional; elsewhere omit the field instead.
+        nullable = {"health_url", "backend_ref", "expected_revision"}
+        bad = sorted(k for k in self.model_fields_set if k not in nullable and getattr(self, k) is None)
+        if bad:
+            raise ValueError(f"null is not allowed for: {', '.join(bad)} (omit the field to keep its value)")
+        return self
 
 
 class StatusChange(BaseModel):

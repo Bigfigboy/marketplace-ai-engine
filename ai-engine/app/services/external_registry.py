@@ -275,7 +275,8 @@ def find_runnable(db: Session, slug: str, principal: Principal) -> ExternalAgent
     if agent is None:
         return None
     if not can_see(db, agent, principal):
-        raise ForbiddenError("Your company has no access to this agent.", code="agent_access_denied")
+        # A private agent is indistinguishable from a missing one for companies without a grant.
+        raise NotFoundError("Agent not found.", code="agent_not_found")
     if agent.approval_status != "approved":
         raise ForbiddenError("This agent is not approved.", code="agent_not_approved")
     if not agent.is_active:

@@ -29,6 +29,7 @@ from app.database.session import build_engine, build_sessionmaker, run_migration
 from app.security.auth import create_api_key, hash_api_key
 from app.security.middleware import AuthMiddleware, BodySizeLimitMiddleware, RequestContextMiddleware
 from app.security.rate_limit import SlidingWindowRateLimiter
+from app.services.agent_secrets import secrets_key_problem
 from app.services.external_client import ExternalAgentClient
 from app.services.llm import LLMProvider, build_llm_provider
 
@@ -79,6 +80,10 @@ def create_app(settings: Settings | None = None, llm: LLMProvider | None = None)
             # Render Free disks are ephemeral: registered agents would vanish on restart.
             logger.warning("external_agent_registry_on_ephemeral_storage",
                            extra={"hint": "set DATABASE_URL to PostgreSQL (see docs/RENDER_DEPLOYMENT_GUIDE.md)"})
+        if settings.registry_jwt_secret is not None and settings.registry_secret_problem:
+            logger.warning("external_agent_registry_disabled", extra={"reason": settings.registry_secret_problem})
+        if settings.external_agent_secrets_key is not None and secrets_key_problem(settings):
+            logger.warning("external_agent_secrets_key_invalid", extra={"reason": secrets_key_problem(settings)})
         logger.info("startup", extra={"llm_provider": app.state.llm.mode, "model": app.state.llm.model,
                                       "agents": ",".join(app.state.registry.slugs())})
         yield

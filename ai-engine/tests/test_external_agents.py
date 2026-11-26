@@ -315,15 +315,18 @@ def test_restricted_agent_needs_grant(ext):
     env = ext()
     register(env, visibility="restricted")
     r = run(env, business_token("biz-other"))
-    assert r.status_code == 403 and r.json()["error"]["code"] == "agent_access_denied"
+    # Access denied, but answered exactly like a missing agent so private slugs cannot be enumerated.
+    missing = run(env, business_token("biz-other"), slug="no-such-agent")
+    assert r.status_code == missing.status_code == 404
+    assert r.json()["error"]["code"] == missing.json()["error"]["code"] == "agent_not_found"
     assert env.client.get("/agents/fin-docs", headers=business_token("biz-other")).status_code == 404
     assert env.client.put("/registry/external-agents/fin-docs/grants/biz-1", headers=registry_token()).status_code == 204
     assert run(env, business_token("biz-1")).status_code == 200
-    assert run(env, business_token("biz-other")).status_code == 403
+    assert run(env, business_token("biz-other")).status_code == 404
     grants = env.client.get("/registry/external-agents/fin-docs/grants", headers=registry_token()).json()["grants"]
     assert [g["company_id"] for g in grants] == ["biz-1"]
     assert env.client.delete("/registry/external-agents/fin-docs/grants/biz-1", headers=registry_token()).status_code == 204
-    assert run(env, business_token("biz-1")).status_code == 403
+    assert run(env, business_token("biz-1")).status_code == 404
 
 
 def test_company_isolation_of_external_runs(ext):
@@ -375,7 +378,7 @@ def test_streamed_response_without_length_is_capped(ext):
     env = ext(external_agent_max_response_bytes=2048)
     register(env)
 
-    def stream():
+    async def stream():                  # the engine reads agents asynchronously (hard deadline)
         for _ in range(100):
             yield b"x" * 100
     env.net.handler = lambda r: httpx.Response(200, content=stream())
@@ -669,3 +672,120 @@ def test_external_agents_can_be_switched_off(ext):
     register(env)
     assert run(env, business_token("biz-1")).status_code == 404
     assert env.client.get("/agents/fin-docs", headers=business_token("biz-1")).status_code == 404
+
+
+@pytest.mark.parametrize("secret", ["too-short-registry-secret", ENGINE_SECRET])
+def test_weak_or_reused_registry_secret_disables_registry(ext, secret):
+    env = ext(registry_jwt_secret=secret)
+    r = env.client.put("/registry/external-agents/fin-docs", headers=registry_token(secret=secret), json=config())
+    assert r.status_code == 503 and r.json()["error"]["code"] == "registry_not_configured"
+    assert env.client.get("/health").json()["external_agents"]["registry_configured"] is False
+
+
+def test_secrets_key_may_be_a_long_random_string(ext):
+    """Operators on a phone can paste any random value of >= 32 characters instead of a Fernet key."""
+    env = ext(external_agent_secrets_key="pasted-from-a-password-manager-0123456789ABCDEFGH")
+    env.net.handler = lambda request: httpx.Response(200, json={"response": "ok"})
+    assert register(env).status_code == 201
+    assert run(env, business_token("biz-1")).json()["status"] == "success"
+    assert env.client.get("/health").json()["external_agents"]["secrets_key_configured"] is True
+
+
+def test_short_secrets_key_is_reported_not_crashing(ext):
+    env = ext(external_agent_secrets_key="short")
+    assert env.client.get("/health").json()["external_agents"]["secrets_key_configured"] is False
+    r = env.client.put("/registry/external-agents/fin-docs", headers=registry_token(), json=config())
+    assert r.status_code == 503 and r.json()["error"]["code"] == "registry_not_configured"
+
+
+# ── regressions from the security review ─────────────────────────────────────
+def test_compressed_responses_are_refused_without_decompressing(ext):
+    """A tiny gzip 'bomb' must never be inflated: we ask for identity and refuse any encoding."""
+    import gzip
+
+    env = ext()
+    register(env)
+    bomb = gzip.compress(gzip.compress(b"\0" * (64 * 1024 * 1024)))           # 64 MiB of zeros, a few KB
+
+    async def body():
+        yield bomb
+    env.net.handler = lambda r: httpx.Response(200, headers={"Content-Encoding": "gzip, gzip"}, content=body())
+    r = run(env, business_token("biz-1"))
+    assert r.status_code == 502 and r.json()["error"]["code"] == "external_agent_invalid_response"
+    assert env.net.requests[-1].headers["accept-encoding"] == "identity"
+
+
+def test_total_deadline_covers_slow_headers(ext):
+    """A server that never finishes its headers is cut at the agent timeout, not per-read."""
+    import asyncio
+
+    env = ext()
+    register(env, timeout_seconds=1)
+
+    async def stall(request):
+        await asyncio.sleep(30)
+        return httpx.Response(200, json={"response": "late"})
+    env.net.handler = stall
+    started = time.monotonic()
+    r = run(env, business_token("biz-1"))
+    assert r.status_code == 504 and r.json()["error"]["code"] == "external_agent_timeout"
+    assert time.monotonic() - started < 5
+
+
+def test_total_deadline_covers_dripping_body(ext):
+    import asyncio
+
+    env = ext()
+    register(env, timeout_seconds=1)
+
+    async def drip():
+        yield b'{"response": "'
+        for _ in range(100):
+            await asyncio.sleep(0.2)                 # each chunk arrives well within a per-read timeout
+            yield b"a"
+    env.net.handler = lambda r: httpx.Response(200, content=drip())
+    started = time.monotonic()
+    r = run(env, business_token("biz-1"))
+    assert r.status_code == 504 and time.monotonic() - started < 5
+
+
+def test_deeply_nested_json_is_an_invalid_response_not_a_crash(ext):
+    env = ext()
+    register(env)
+    nested = b'{"response": "ok", "data": {"x": ' + b"[" * 100_000 + b"]" * 100_000 + b"}}"
+    env.net.handler = lambda r: httpx.Response(200, content=nested)
+    r = run(env, business_token("biz-1"))
+    assert r.status_code == 502 and r.json()["error"]["code"] == "external_agent_invalid_response"
+
+
+@pytest.mark.parametrize("field", ["is_active", "auth_method", "approval_status", "name", "visibility",
+                                   "timeout_seconds", "supported_languages"])
+def test_patch_rejects_null_for_required_fields(ext, field):
+    env = ext()
+    register(env)
+    r = env.client.patch("/registry/external-agents/fin-docs", headers=registry_token(), json={field: None})
+    assert r.status_code == 422
+    agent = env.client.get("/registry/external-agents/fin-docs", headers=registry_token()).json()["agent"]
+    assert agent["is_active"] is True and agent["revision"] == 1
+    r = env.client.patch("/registry/external-agents/fin-docs", headers=registry_token(), json={"health_url": None})
+    assert r.status_code == 200 and r.json()["agent"]["health_url"] is None
+
+
+@pytest.mark.parametrize("address", ["fec0::1", "64:ff9b:1::5db8:d822"])
+def test_site_local_and_local_nat64_are_not_public(address):
+    from app.services.ssrf import is_public_address
+
+    assert is_public_address(address) is False
+    assert is_public_address("64:ff9b::5db8:d822") is True          # well-known NAT64 of a public IPv4
+
+
+def test_fullwidth_dot_ip_literals_are_refused(ext):
+    env = ext()
+    r = register(env, endpoint_url="https://93。84。216。34/run", health_url=None)
+    assert r.status_code == 422 and r.json()["error"]["code"] == "endpoint_host_not_allowed"
+
+
+def test_one_agent_cannot_take_every_engine_slot(ext):
+    env = ext(external_agent_max_concurrency=4)
+    client = env.client.app.state.external_client
+    assert client._agent_semaphore("a", 50)._initial_value == 2

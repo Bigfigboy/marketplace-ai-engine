@@ -74,7 +74,7 @@ def _embedded_ipv4(ip: ipaddress.IPv6Address) -> ipaddress.IPv4Address | None:
         return ip.sixtofour
     if ip.teredo is not None:
         return ip.teredo[1]
-    if ip in _NAT64 or ip in _NAT64_LOCAL:
+    if ip in _NAT64:
         return ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF)
     return None
 
@@ -86,6 +86,9 @@ def is_public_address(address: str) -> bool:
     except ValueError:
         return False
     if isinstance(ip, ipaddress.IPv6Address):
+        # Local-use NAT64 (operator-chosen layout) and deprecated site-local are never public.
+        if ip in _NAT64_LOCAL or ip.is_site_local:
+            return False
         embedded = _embedded_ipv4(ip)
         if embedded is not None:
             return is_public_address(str(embedded))
@@ -130,9 +133,12 @@ def validate_url(url: str, *, allowed_ports: frozenset[int], allowed_suffixes: t
         raise EndpointError("IP addresses are not allowed as endpoints; use a public DNS name.",
                             code="endpoint_host_not_allowed")
     try:
-        host = raw_host.encode("idna").decode("ascii").lower()
+        host = raw_host.encode("idna").decode("ascii").lower().rstrip(".")
     except UnicodeError:
         raise EndpointError("The endpoint host name is not valid.") from None
+    if _host_is_ip_literal(host):            # e.g. full-width dots: "127。0。0。1" -> "127.0.0.1"
+        raise EndpointError("IP addresses are not allowed as endpoints; use a public DNS name.",
+                            code="endpoint_host_not_allowed")
     labels = host.split(".")
     if len(labels) < 2 or any(not label or len(label) > 63 for label in labels):
         raise EndpointError("The endpoint must be a fully qualified public host name.",

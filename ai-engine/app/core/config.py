@@ -192,6 +192,18 @@ class Settings(BaseSettings):
         return [o for o in origins if o != "*"]
 
     @property
+    def registry_secret_problem(self) -> str | None:
+        """Why the registry is unusable, or None. A weak or reused secret disables it (fail closed)."""
+        if self.registry_jwt_secret is None:
+            return "REGISTRY_JWT_SECRET is not set"
+        value = self.registry_jwt_secret.get_secret_value()
+        if len(value) < 32:
+            return "REGISTRY_JWT_SECRET is shorter than 32 characters"
+        if self.jwt_secret is not None and value == self.jwt_secret.get_secret_value():
+            return "REGISTRY_JWT_SECRET must differ from JWT_SECRET"
+        return None
+
+    @property
     def external_allowed_host_suffixes(self) -> tuple[str, ...]:
         return tuple(h.strip().lower().lstrip(".") for h in self.external_agent_allowed_host_suffixes.split(",")
                      if h.strip())

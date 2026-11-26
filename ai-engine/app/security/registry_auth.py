@@ -42,7 +42,7 @@ class RegistryActor:
 def authenticate_registry(settings: Settings, credential: str) -> RegistryActor:
     import jwt
 
-    if settings.registry_jwt_secret is None:
+    if settings.registry_secret_problem is not None:
         raise AppError("The agent registry is not configured on this AI Engine (REGISTRY_JWT_SECRET).",
                        code="registry_not_configured", status_code=503)
     try:

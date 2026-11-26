@@ -4,8 +4,10 @@ Guarantees for every call:
 * SSRF checks + DNS validation on each call and IP pinning (see ``app.services.ssrf``);
 * HTTPS only, no redirects, no proxies from the environment, a fresh connection per call
   (pooled connections are keyed by IP and must not be shared between host names);
-* request size limit, streamed response with a hard size limit, connect/read timeouts and an
-  overall deadline;
+* request size limit, streamed response with a hard size limit counted on the raw bytes
+  (``Accept-Encoding: identity``; compressed responses are refused, so no decompression bombs);
+* connect/read timeouts AND one hard deadline for the whole exchange (connect, TLS, headers,
+  body), so a server dripping bytes cannot hold a slot past the agent's timeout;
 * per-agent and engine-wide concurrency limits (no queueing: a busy agent returns 429);
 * no automatic retries (agent calls are not idempotent; ``X-Keme-Run-Id`` lets the developer
   de-duplicate);
@@ -14,11 +16,14 @@ Guarantees for every call:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,6 +45,24 @@ _CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 class ExternalAgentError(AppError):
     status_code = 502
     code = "external_agent_error"
+
+
+async def _single(content: bytes):
+    yield content
+
+
+def _timeout() -> ExternalAgentError:
+    return ExternalAgentError("The third-party agent did not answer in time.", code="external_agent_timeout",
+                              status_code=504)
+
+
+def _too_large() -> ExternalAgentError:
+    return ExternalAgentError("The third-party agent response is too large.", code="external_agent_response_too_large")
+
+
+def _invalid() -> ExternalAgentError:
+    return ExternalAgentError("The third-party agent returned an invalid response.",
+                              code="external_agent_invalid_response")
 
 
 class ExternalUsage(BaseModel):
@@ -101,6 +124,8 @@ class ExternalAgentClient:
 
     # ── concurrency ──────────────────────────────────────────────────────────
     def _agent_semaphore(self, agent_id: str, size: int) -> threading.BoundedSemaphore:
+        # One agent may never take every engine-wide slot (at most half of them).
+        size = max(1, min(size, self.settings.external_agent_max_concurrency // 2 or 1))
         with self._lock:
             current = self._per_agent.get(agent_id)
             if current is None or current[0] != size:
@@ -119,6 +144,12 @@ class ExternalAgentClient:
         if len(body) > self.settings.external_agent_max_request_bytes:
             raise AppError("The request is too large for third-party agents.", code="external_agent_request_too_large",
                            status_code=413)
+        with self._slots(target):
+            return self._call(target, body, run_id=run_id, deadline=deadline, method="POST")
+
+    @contextmanager
+    def _slots(self, target: ExternalCallTarget) -> Iterator[None]:
+        """Per-agent + engine-wide slots; no queueing (busy -> 429)."""
         agent_sem = self._agent_semaphore(target.agent_id, target.max_concurrency)
         if not agent_sem.acquire(blocking=False):
             raise AppError("The agent is busy, retry shortly.", code="external_agent_busy", status_code=429,
@@ -128,7 +159,7 @@ class ExternalAgentClient:
                 raise AppError("Too many third-party agent calls in progress, retry shortly.",
                                code="external_agent_busy", status_code=429, headers={"Retry-After": "2"})
             try:
-                return self._call(target, body, run_id=run_id, deadline=deadline, method="POST")
+                yield
             finally:
                 self._global.release()
         finally:
@@ -137,8 +168,10 @@ class ExternalAgentClient:
     def health(self, target: ExternalCallTarget, health_url: str) -> tuple[bool, str]:
         """GET the health URL. Returns (ok, short status) and never raises for network errors."""
         try:
-            result = self._raw(target, b"", run_id="health", deadline=time.monotonic() + min(10.0, target.timeout_seconds),
-                               method="GET", url=health_url)
+            with self._slots(target):
+                result = self._raw(target, b"", run_id="health",
+                                   deadline=time.monotonic() + min(10.0, target.timeout_seconds),
+                                   method="GET", url=health_url)
         except AppError as exc:
             return False, exc.code
         status, payload = result
@@ -153,6 +186,7 @@ class ExternalAgentClient:
             "Host": endpoint.host if endpoint.port == 443 else f"{endpoint.host}:{endpoint.port}",
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
+            "Accept-Encoding": "identity",
             "X-Keme-Agent": target.slug,
             "X-Keme-Run-Id": run_id,
             "X-Keme-Timestamp": timestamp,
@@ -168,51 +202,19 @@ class ExternalAgentClient:
     def _raw(self, target: ExternalCallTarget, body: bytes, *, run_id: str, deadline: float, method: str,
              url: str | None = None) -> tuple[int, Any]:
         endpoint = self.validate(url or target.endpoint_url)          # re-resolved on every call
-        address = endpoint.addresses[0]
-        literal = f"[{address}]" if ":" in address else address
-        pinned_url = f"https://{literal}:{endpoint.port}{endpoint.path_query}"
-        remaining = deadline - time.monotonic()
+        # Hard budget: the agent's own timeout, never beyond the run's overall deadline.
+        remaining = min(deadline - time.monotonic(), target.timeout_seconds)
         if remaining < 0.5:
-            raise ExternalAgentError("The third-party agent did not answer in time.", code="external_agent_timeout",
-                                     status_code=504)
-        read_timeout = min(target.timeout_seconds, remaining)
-        timeout = httpx.Timeout(connect=min(self.settings.external_agent_connect_timeout_seconds, read_timeout),
-                                read=read_timeout, write=read_timeout, pool=1.0)
-        limit = self.settings.external_agent_max_response_bytes
+            raise _timeout()
         started = time.monotonic()
+        # The whole exchange (connect, TLS, headers, body) runs under ONE hard deadline: per-read
+        # socket timeouts alone let a server drip bytes forever and pin our concurrency slots.
         try:
-            with httpx.Client(transport=self.transport, follow_redirects=False, trust_env=False,
-                              timeout=timeout, max_redirects=0) as client:
-                with client.stream(method, pinned_url, content=body or None,
-                                   headers=self._headers(target, endpoint, body, run_id),
-                                   extensions={"sni_hostname": endpoint.host}) as response:
-                    status = response.status_code
-                    if 300 <= status < 400:
-                        raise ExternalAgentError("The third-party agent tried to redirect; redirects are not allowed.",
-                                                 code="external_agent_redirect_blocked")
-                    declared = response.headers.get("content-length", "")
-                    if declared.isdigit() and int(declared) > limit:
-                        raise ExternalAgentError("The third-party agent response is too large.",
-                                                 code="external_agent_response_too_large")
-                    chunks: list[bytes] = []
-                    size = 0
-                    for chunk in response.iter_bytes():
-                        size += len(chunk)
-                        if size > limit:
-                            raise ExternalAgentError("The third-party agent response is too large.",
-                                                     code="external_agent_response_too_large")
-                        if time.monotonic() > deadline:
-                            raise ExternalAgentError("The third-party agent did not answer in time.",
-                                                     code="external_agent_timeout", status_code=504)
-                        chunks.append(chunk)
-                    raw = b"".join(chunks)
-                    retry_after = response.headers.get("retry-after", "")
-                    external_id = response.headers.get("x-request-id", "")
-        except httpx.TimeoutException:
-            raise ExternalAgentError("The third-party agent did not answer in time.", code="external_agent_timeout",
-                                     status_code=504) from None
-        except httpx.HTTPError:
-            raise ExternalAgentError("The third-party agent is unavailable.", code="external_agent_unavailable") from None
+            status, raw, retry_after, external_id = asyncio.run(asyncio.wait_for(
+                self._exchange(target, endpoint, body, run_id=run_id, method=method, remaining=remaining),
+                timeout=remaining))
+        except TimeoutError:
+            raise _timeout() from None
         logger.info("external_agent_http", extra={"agent": target.slug, "status": status,
                                                   "duration_ms": int((time.monotonic() - started) * 1000)})
         if status in (401, 403):
@@ -227,12 +229,56 @@ class ExternalAgentClient:
                                      if status >= 500 else "external_agent_rejected_request")
         try:
             payload = json.loads(raw.decode("utf-8")) if raw else None
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise ExternalAgentError("The third-party agent returned an invalid response.",
-                                     code="external_agent_invalid_response") from None
+        except (UnicodeDecodeError, ValueError, RecursionError):      # incl. JSONDecodeError, deep nesting
+            raise _invalid() from None
         if method == "POST":
             payload = {"__body": payload, "__request_id": external_id}
         return status, payload
+
+    async def _exchange(self, target: ExternalCallTarget, endpoint: ValidatedEndpoint, body: bytes, *, run_id: str,
+                        method: str, remaining: float) -> tuple[int, bytes, str, str]:
+        address = endpoint.addresses[0]
+        literal = f"[{address}]" if ":" in address else address
+        pinned_url = f"https://{literal}:{endpoint.port}{endpoint.path_query}"
+        read_timeout = min(target.timeout_seconds, remaining)
+        timeout = httpx.Timeout(connect=min(self.settings.external_agent_connect_timeout_seconds, read_timeout),
+                                read=read_timeout, write=read_timeout, pool=1.0)
+        limit = self.settings.external_agent_max_response_bytes
+        try:
+            async with httpx.AsyncClient(transport=self.transport, follow_redirects=False, trust_env=False,
+                                         timeout=timeout, max_redirects=0) as client:
+                async with client.stream(method, pinned_url, content=body or None,
+                                         headers=self._headers(target, endpoint, body, run_id),
+                                         extensions={"sni_hostname": endpoint.host}) as response:
+                    status = response.status_code
+                    if 300 <= status < 400:
+                        raise ExternalAgentError("The third-party agent tried to redirect; redirects are not allowed.",
+                                                 code="external_agent_redirect_blocked")
+                    # We ask for identity encoding and never decompress: a few KB of gzip could
+                    # otherwise expand to gigabytes before any size check runs.
+                    encoding = response.headers.get("content-encoding", "").strip().lower()
+                    if encoding not in ("", "identity"):
+                        raise _invalid()
+                    declared = response.headers.get("content-length", "")
+                    if declared.isdigit() and int(declared) > limit:
+                        raise _too_large()
+                    chunks: list[bytes] = []
+                    size = 0
+                    if response.is_stream_consumed:     # in-memory responses (test transports) are pre-read
+                        stream: Any = _single(response.content)
+                    else:
+                        stream = response.aiter_raw()
+                    async for chunk in stream:
+                        size += len(chunk)
+                        if size > limit:
+                            raise _too_large()
+                        chunks.append(chunk)
+                    return (status, b"".join(chunks), response.headers.get("retry-after", ""),
+                            response.headers.get("x-request-id", ""))
+        except httpx.TimeoutException:
+            raise _timeout() from None
+        except httpx.HTTPError:
+            raise ExternalAgentError("The third-party agent is unavailable.", code="external_agent_unavailable") from None
 
     def _call(self, target: ExternalCallTarget, body: bytes, *, run_id: str, deadline: float, method: str) -> CallResult:
         started = time.monotonic()
@@ -243,11 +289,15 @@ class ExternalAgentClient:
                                      code="external_agent_invalid_response")
         try:
             parsed = ExternalResponse.model_validate(payload)
-        except ValidationError:
+        except (ValidationError, RecursionError):
             raise ExternalAgentError("The third-party agent returned an invalid response.",
                                      code="external_agent_invalid_response") from None
         parsed.response = _CONTROL_RE.sub("", parsed.response)
-        if parsed.data is not None and len(json.dumps(parsed.data, ensure_ascii=False)) > 100_000:
+        try:
+            data_size = len(json.dumps(parsed.data, ensure_ascii=False)) if parsed.data is not None else 0
+        except (ValueError, TypeError, RecursionError):
+            raise _invalid() from None
+        if data_size > 100_000:
             raise ExternalAgentError("The third-party agent response is too large.",
                                      code="external_agent_response_too_large")
         candidate = parsed.request_id or header_id or ""

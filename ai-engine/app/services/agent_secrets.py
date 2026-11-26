@@ -32,10 +32,36 @@ def _fernet(settings: Settings):
 
     if settings.external_agent_secrets_key is None:
         raise RegistryNotConfigured("EXTERNAL_AGENT_SECRETS_KEY is not configured on the AI Engine.")
+    return Fernet(fernet_key(settings.external_agent_secrets_key.get_secret_value()))
+
+
+def fernet_key(value: str) -> bytes:
+    """A Fernet key as is, or one derived from any random string of >= 32 characters.
+
+    The derived form lets an operator paste a long random value (password manager, Render
+    "Generate") from a phone instead of running Python to make a Fernet key.
+    """
+    import binascii
+
     try:
-        return Fernet(settings.external_agent_secrets_key.get_secret_value().encode("ascii"))
-    except (ValueError, UnicodeError):
-        raise RegistryNotConfigured("EXTERNAL_AGENT_SECRETS_KEY is not a valid Fernet key.") from None
+        raw = value.encode("ascii")
+        if len(base64.urlsafe_b64decode(raw)) == 32 and len(raw) == 44:
+            return raw
+    except (ValueError, UnicodeError, binascii.Error):
+        pass
+    if len(value) < 32:
+        raise RegistryNotConfigured("EXTERNAL_AGENT_SECRETS_KEY must be a Fernet key or a random string "
+                                    "of at least 32 characters.")
+    digest = hashlib.sha256(b"keme-external-agent-secrets:" + value.encode("utf-8")).digest()
+    return base64.urlsafe_b64encode(digest)
+
+
+def secrets_key_problem(settings: Settings) -> str | None:
+    try:
+        _fernet(settings)
+    except RegistryNotConfigured as exc:
+        return str(exc)
+    return None
 
 
 def generate_secret() -> str:
@@ -52,7 +78,7 @@ def decrypt_secret(settings: Settings, token: str) -> str:
     try:
         return _fernet(settings).decrypt(token.encode("ascii")).decode("utf-8")
     except InvalidToken:
-        raise RegistryNotConfigured("The stored agent credential cannot be decrypted (key changed?).") from None
+        raise RegistryNotConfigured("The agent credentials are not available on this AI Engine.") from None
 
 
 def sign(secret: str, timestamp: str, run_id: str, body: bytes) -> str:
